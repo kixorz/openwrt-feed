@@ -1,0 +1,113 @@
+#!/bin/sh /etc/rc.common
+
+USE_PROCD=1
+
+START=95
+STOP=01
+
+NAME=hostrecord
+PROG=/usr/bin/$NAME
+SECTION=default
+
+# Log to syslog (logread) and, when run interactively, to the terminal.
+log_error() {
+	logger -t "$NAME" -p daemon.err "$*"
+	echo "$NAME: $*" >&2
+}
+
+# require_opt OPTION VALUE: fail (and log) if VALUE is empty.
+require_opt() {
+	[ -n "$2" ] && return 0
+	log_error "hostrecord.$SECTION.$1 is not set, not starting"
+	return 1
+}
+
+start_service() {
+	local iface stack dns_zone dns_name dns_ttl ipv6_temporary aws_key aws_secret
+
+	config_load "$NAME"
+
+	config_get iface "$SECTION" if
+	config_get stack "$SECTION" stack
+	config_get dns_zone "$SECTION" dns_zone
+	config_get dns_name "$SECTION" dns_name
+	config_get dns_ttl "$SECTION" dns_ttl
+	config_get_bool ipv6_temporary "$SECTION" ipv6_temporary 0
+	config_get aws_key "$SECTION" aws_key
+	config_get aws_secret "$SECTION" aws_secret
+
+	[ -n "$stack" ] || stack=0
+	[ -n "$dns_ttl" ] || dns_ttl=60
+
+	# Refuse to start with a configuration the daemon would only reject. With
+	# respawn this would otherwise loop and fill the log. Fix the options with
+	# `uci set` and `uci commit hostrecord`; the config file trigger restarts it.
+	local invalid=0
+	require_opt if "$iface" || invalid=1
+	require_opt dns_zone "$dns_zone" || invalid=1
+	require_opt dns_name "$dns_name" || invalid=1
+	case "$stack" in
+	0 | 1 | 2) ;;
+	*)
+		log_error "hostrecord.$SECTION.stack must be 0, 1 or 2 (got '$stack'), not starting"
+		invalid=1
+		;;
+	esac
+	case "$dns_ttl" in
+	'' | *[!0-9]*)
+		log_error "hostrecord.$SECTION.dns_ttl must be a positive integer (got '$dns_ttl'), not starting"
+		invalid=1
+		;;
+	*)
+		if [ "$dns_ttl" -le 0 ]; then
+			log_error "hostrecord.$SECTION.dns_ttl must be a positive integer (got '$dns_ttl'), not starting"
+			invalid=1
+		fi
+		;;
+	esac
+	if [ -n "$aws_key" ] && [ -z "$aws_secret" ]; then
+		log_error "hostrecord.$SECTION.aws_secret is not set but aws_key is, not starting"
+		invalid=1
+	fi
+	if [ -z "$aws_key" ] && [ -n "$aws_secret" ]; then
+		log_error "hostrecord.$SECTION.aws_key is not set but aws_secret is, not starting"
+		invalid=1
+	fi
+	[ "$invalid" -eq 0 ] || return 1
+
+	procd_open_instance
+	procd_set_param command "$PROG"
+	procd_set_param env \
+		HOSTRECORD_IF="$iface" \
+		HOSTRECORD_STACK="$stack" \
+		HOSTRECORD_DNS_ZONE="$dns_zone" \
+		HOSTRECORD_DNS_NAME="$dns_name" \
+		HOSTRECORD_DNS_TTL="$dns_ttl" \
+		HOSTRECORD_IPV6_TEMPORARY="$ipv6_temporary"
+	# Without keys the daemon uses the AWS default credential chain.
+	[ -z "$aws_key" ] || procd_append_param env \
+		HOSTRECORD_AWS_KEY="$aws_key" \
+		HOSTRECORD_AWS_SECRET="$aws_secret"
+	# Restart on crash or transient failure: threshold 3600 s (an exit sooner
+	# than that after the start counts as a failed run), 5 s between restarts,
+	# retry limit 0 = unlimited.
+	procd_set_param respawn 3600 5 0
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param file "/etc/config/$NAME"
+	procd_close_instance
+}
+
+service_triggers() {
+	local network
+
+	procd_add_reload_trigger "$NAME"
+
+	# The daemon waits for its interface and resyncs on its own, so no
+	# interface trigger is needed. If the user names the logical interface the
+	# device belongs to, also reload on its ifup/ifdown events.
+	config_load "$NAME"
+	config_get network "$SECTION" network
+	[ -z "$network" ] || procd_add_interface_trigger "interface.*" "$network" \
+		/etc/init.d/"$NAME" reload
+}

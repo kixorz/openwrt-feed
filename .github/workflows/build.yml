@@ -1,0 +1,102 @@
+name: Build and publish feed
+
+# Builds the packages in this repository with the official OpenWrt SDK and
+# publishes them as a signed apk feed on GitHub Pages.
+#   - pull requests: build only
+#   - pushes to main and manual runs: build and publish
+# (The github-pages environment only accepts deployments from the default
+# branch, so tags are not a trigger.)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+env:
+  # OpenWrt release the packages are built against; also the directory in the feed URL.
+  OPENWRT_RELEASE: '25.12.6'
+  FEEDNAME: omnia
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch:
+          - x86_64
+          - aarch64_cortex-a53          # Turris MOX, many arm64 routers
+          - arm_cortex-a9_vfpv3-d16     # Turris Omnia
+          - arm_cortex-a7_neon-vfpv4
+          - mipsel_24kc
+          - mips_24kc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build packages
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ matrix.arch }}-${{ env.OPENWRT_RELEASE }}
+          FEEDNAME: ${{ env.FEEDNAME }}
+          PACKAGES: hostlog hostrecord
+          INDEX: 1
+          # Without the secret (forks, pull requests) the feed is built unsigned.
+          PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+
+      - name: Show result
+        run: ls -l bin/packages/${{ matrix.arch }}/${{ env.FEEDNAME }}/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: feed-${{ matrix.arch }}
+          path: bin/packages/${{ matrix.arch }}/${{ env.FEEDNAME }}/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to GitHub Pages
+    needs: build
+    # Publish whatever architectures built, but never from pull requests.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: feed-*
+          path: artifacts
+
+      - name: Assemble site
+        env:
+          APK_PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+        run: |
+          set -eu
+          for dir in artifacts/feed-*; do
+            arch=${dir#artifacts/feed-}
+            mkdir -p "site/${OPENWRT_RELEASE%.*}/$arch/$FEEDNAME"
+            cp -a "$dir"/. "site/${OPENWRT_RELEASE%.*}/$arch/$FEEDNAME/"
+          done
+          # Public key for `apk` on the routers, derived from the signing key.
+          if [ -n "$APK_PRIVATE_KEY" ]; then
+            printf '%s\n' "$APK_PRIVATE_KEY" | openssl pkey -pubout > "site/$FEEDNAME.pem"
+          else
+            echo "::warning::APK_PRIVATE_KEY is not set: the feed is unsigned and has no public key"
+          fi
+          cp README.md site/README.md
+          find site -type f | sort
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - id: deploy
+        uses: actions/deploy-pages@v4

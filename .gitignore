@@ -1,0 +1,12 @@
+# build output
+/bin/
+/logs/
+/tmp/
+
+# editor / OS
+.idea/
+.DS_Store
+*.save
+
+# never commit signing keys
+*.pem
