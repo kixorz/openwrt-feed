@@ -10,3 +10,6 @@
 
 # never commit signing keys
 *.pem
+*.sec
+*.key
+usign.sec

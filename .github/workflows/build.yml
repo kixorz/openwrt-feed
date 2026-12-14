@@ -1,9 +1,13 @@
 name: Build and publish feed
 
 # Builds the packages in this repository with the official OpenWrt SDK and
-# publishes them as a signed apk feed on GitHub Pages.
+# publishes them as signed feeds on GitHub Pages, one per release line:
+#   - 25.12 (OpenWrt 25.12.x): apk format, signed with the ECDSA key APK_PRIVATE_KEY
+#   - 24.10 (OpenWrt 24.10.x): ipk format (opkg, e.g. Turris OS 9.x), signed with
+#     the usign key KEY_BUILD
+# Triggers:
 #   - pull requests: build only
-#   - pushes to main and manual runs: build and publish
+#   - pushes to main and manual runs: build, verify and publish
 # (The github-pages environment only accepts deployments from the default
 # branch, so tags are not a trigger.)
 
@@ -15,58 +19,62 @@ on:
   workflow_dispatch:
 
 env:
-  # OpenWrt release the packages are built against; also the directory in the feed URL.
-  OPENWRT_RELEASE: '25.12.6'
   FEEDNAME: omnia
 
 jobs:
   build:
-    name: Build (${{ matrix.arch }})
+    name: Build (${{ matrix.line }}, ${{ matrix.arch }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        arch:
-          - x86_64
-          - aarch64_cortex-a53          # Turris MOX, many arm64 routers
-          - arm_cortex-a9_vfpv3-d16     # Turris Omnia
-          - arm_cortex-a7_neon-vfpv4
-          - mipsel_24kc
-          - mips_24kc
+        # release: SDK release the packages are built against.
+        # line:    major.minor, the directory in the feed URL.
+        # format:  package format of the release; selects the signing key.
+        include:
+          # OpenWrt 25.12: apk
+          - { line: '25.12', release: '25.12.6', format: apk, arch: x86_64 }
+          - { line: '25.12', release: '25.12.6', format: apk, arch: aarch64_cortex-a53 }        # Turris MOX, many arm64 routers
+          - { line: '25.12', release: '25.12.6', format: apk, arch: arm_cortex-a9_vfpv3-d16 }   # Turris Omnia
+          - { line: '25.12', release: '25.12.6', format: apk, arch: arm_cortex-a7_neon-vfpv4 }
+          - { line: '25.12', release: '25.12.6', format: apk, arch: mipsel_24kc }
+          - { line: '25.12', release: '25.12.6', format: apk, arch: mips_24kc }
+          # OpenWrt 24.10: ipk (Turris OS 9.x is based on it)
+          - { line: '24.10', release: '24.10.8', format: ipk, arch: x86_64 }                    # for testing
+          - { line: '24.10', release: '24.10.8', format: ipk, arch: arm_cortex-a9_vfpv3-d16 }   # Turris Omnia
+          - { line: '24.10', release: '24.10.8', format: ipk, arch: aarch64_cortex-a53 }        # Turris MOX
     steps:
       - uses: actions/checkout@v4
 
       - name: Build packages
         uses: openwrt/gh-action-sdk@main
         env:
-          ARCH: ${{ matrix.arch }}-${{ env.OPENWRT_RELEASE }}
+          ARCH: ${{ matrix.arch }}-${{ matrix.release }}
           FEEDNAME: ${{ env.FEEDNAME }}
           PACKAGES: hostlog hostrecord
           INDEX: 1
-          # Without the secret (forks, pull requests) the feed is built unsigned.
-          PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
+          # Without the secrets (forks, pull requests) the feed is built unsigned.
+          PRIVATE_KEY: ${{ matrix.format == 'apk' && secrets.APK_PRIVATE_KEY || '' }}
+          KEY_BUILD: ${{ matrix.format == 'ipk' && secrets.KEY_BUILD || '' }}
 
       - name: Show result
         run: ls -l bin/packages/${{ matrix.arch }}/${{ env.FEEDNAME }}/
 
       - uses: actions/upload-artifact@v4
         with:
-          name: feed-${{ matrix.arch }}
+          name: feed-${{ matrix.line }}-${{ matrix.arch }}
           path: bin/packages/${{ matrix.arch }}/${{ env.FEEDNAME }}/
           if-no-files-found: error
 
-  publish:
-    name: Publish to GitHub Pages
+  # Merges the feeds of both release lines into one site (GitHub Pages deploys
+  # the whole site at once), never from pull requests.
+  assemble:
+    name: Assemble site
     needs: build
-    # Publish whatever architectures built, but never from pull requests.
+    # Use whatever built. A release line without any successful job is left out
+    # of the site, except 25.12, which is required (checked below).
     if: ${{ !cancelled() && needs.build.result != 'skipped' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
 
@@ -80,17 +88,31 @@ jobs:
           APK_PRIVATE_KEY: ${{ secrets.APK_PRIVATE_KEY }}
         run: |
           set -eu
+          # artifacts/feed-<line>-<arch>/ -> site/<line>/<arch>/<feedname>/
+          # (<line> contains no dash; <arch> may.)
           for dir in artifacts/feed-*; do
-            arch=${dir#artifacts/feed-}
-            mkdir -p "site/${OPENWRT_RELEASE%.*}/$arch/$FEEDNAME"
-            cp -a "$dir"/. "site/${OPENWRT_RELEASE%.*}/$arch/$FEEDNAME/"
+            [ -d "$dir" ] || continue
+            name=${dir#artifacts/feed-}
+            line=${name%%-*}
+            arch=${name#*-}
+            mkdir -p "site/$line/$arch/$FEEDNAME"
+            cp -a "$dir"/. "site/$line/$arch/$FEEDNAME/"
           done
+          if [ ! -d site/25.12 ]; then
+            echo "::error::No 25.12 feed was built, nothing to publish"
+            exit 1
+          fi
+          if [ ! -d site/24.10 ]; then
+            echo "::warning::No 24.10 feed was built; it is left out of the site"
+          fi
           # Public key for `apk` on the routers, derived from the signing key.
           if [ -n "$APK_PRIVATE_KEY" ]; then
             printf '%s\n' "$APK_PRIVATE_KEY" | openssl pkey -pubout > "site/$FEEDNAME.pem"
           else
-            echo "::warning::APK_PRIVATE_KEY is not set: the feed is unsigned and has no public key"
+            echo "::warning::APK_PRIVATE_KEY is not set: the apk feed is unsigned and has no public key"
           fi
+          # Public key for `opkg` on the routers (usign); public, kept in the repository.
+          cp keys/omnia-usign.pub "site/$FEEDNAME-usign.pub"
           cp README.md site/README.md
           find site -type f | sort
 
@@ -98,5 +120,60 @@ jobs:
         with:
           path: site
 
+      # The same site as a plain artifact for the verification job.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: site
+          path: site
+
+  # Installs the 24.10 x86_64 packages from the assembled feed in a container.
+  # Deployment gate: when the 24.10 x86_64 feed is missing (that build failed)
+  # this job succeeds without doing anything, so the 25.12 feed still gets
+  # published. When the feed exists and verification fails, this job fails and
+  # `deploy` does not run, so a broken feed is never published.
+  verify-ipk:
+    name: Verify ipk feed (24.10, x86_64)
+    needs: assemble
+    if: ${{ !cancelled() && needs.assemble.result == 'success' }}
+    runs-on: ubuntu-latest
+    env:
+      VERIFY_ARCH: x86_64
+      VERIFY_RELEASE: '24.10.8'   # keep in sync with the matrix
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: site
+          path: site
+
+      - name: Check for the feed
+        id: feed
+        run: |
+          if [ -f "site/${VERIFY_RELEASE%.*}/$VERIFY_ARCH/$FEEDNAME/Packages" ]; then
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::No 24.10 $VERIFY_ARCH feed in the site, skipping verification"
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Verify
+        if: ${{ steps.feed.outputs.present == 'true' }}
+        run: scripts/verify-ipk-feed.sh site "$VERIFY_ARCH" "$VERIFY_RELEASE"
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: [assemble, verify-ipk]
+    # Only when the site was assembled and verification passed (or was skipped
+    # because there is no 24.10 x86_64 feed, see verify-ipk).
+    if: ${{ !cancelled() && needs.assemble.result == 'success' && needs.verify-ipk.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
       - id: deploy
         uses: actions/deploy-pages@v4

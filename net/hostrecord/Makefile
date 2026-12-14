@@ -7,12 +7,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=hostrecord
-PKG_VERSION:=1.0.0
+PKG_VERSION:=1.0.1
 PKG_RELEASE:=1
 
 PKG_SOURCE:=$(PKG_NAME)-v$(PKG_VERSION).tar.gz
 PKG_SOURCE_URL:=https://codeload.github.com/kixorz/hostrecord/tar.gz/v$(PKG_VERSION)?
-PKG_HASH:=475a834ff24d110860841b2a53b942886f40f5fbb2af883c64bb27ff0ef85361
+PKG_HASH:=5db86237438160369765bc18fdf86c2af204c93a9fb64213aad38bb7edfbfb5b
 
 PKG_MAINTAINER:=Adam Konrad <git@adamkonrad.com>
 PKG_LICENSE:=MIT
